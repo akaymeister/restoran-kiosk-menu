@@ -1503,13 +1503,39 @@ private class OfflineMenuCache(
             "if(typeof Element!=='undefined')Element.prototype.querySelectorAll=wrapQsa(Element.prototype.querySelectorAll);" +
             "}" +
             "})();</script>"
-        val html = bytes.toString(Charsets.UTF_8)
+        val legacyGridGap = if (chromeMajor in 1..65) "#chips.category-grid,#cards{grid-gap:18px}" else ""
+        val layoutFixStyle = "<style id=\"kiosk-tablet-layout-fix\">" +
+            legacyGridGap +
+            "@media(min-width:340px) and (max-width:560px){" +
+            ".menu-content{padding-left:14px !important;padding-right:14px !important}" +
+            "#chips.category-grid,#cards{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important;grid-gap:12px !important;gap:12px !important}" +
+            ".category-tile>.category-name{font-size:20px !important;padding:12px 12px 14px !important}" +
+            ".category-tile>.category-arrow{width:28px !important;height:28px !important;margin:10px 12px 12px 0 !important;font-size:18px !important}" +
+            ".card-body{padding:10px 12px !important}" +
+            ".card h2{font-size:17px !important}" +
+            ".card p.ingredients{font-size:13px !important}" +
+            ".card b{font-size:16px !important}" +
+            "}" +
+            "@supports not (display:grid){" +
+            "#chips.category-grid,#cards{display:-webkit-flex !important;display:flex !important;-webkit-flex-wrap:wrap !important;flex-wrap:wrap !important}" +
+            "#chips.category-grid>.category-tile,#cards>.card{width:48% !important;margin:1% !important;box-sizing:border-box !important}" +
+            "}" +
+            "@supports not (aspect-ratio:1/1){" +
+            ".category-illustrated>.category-art{height:185px !important}" +
+            ".tablet-card-photo>img{height:175px !important;object-fit:contain !important}" +
+            "}" +
+            "#chips[hidden],#cards[hidden]{display:none !important}" +
+            "</style>"
+        var html = bytes.toString(Charsets.UTF_8)
         val headIdx = html.indexOf("<head>")
-        return if (!html.contains("var __oc,__nc;") && headIdx >= 0) {
-            (html.substring(0, headIdx + 6) + polyfill + html.substring(headIdx + 6)).toByteArray(Charsets.UTF_8)
-        } else {
-            bytes
+        if (!html.contains("var __oc,__nc;") && headIdx >= 0) {
+            html = html.substring(0, headIdx + 6) + polyfill + html.substring(headIdx + 6)
         }
+        val headCloseIdx = html.indexOf("</head>")
+        if (!html.contains("kiosk-tablet-layout-fix") && headCloseIdx >= 0) {
+            html = html.substring(0, headCloseIdx) + layoutFixStyle + html.substring(headCloseIdx)
+        }
+        return html.toByteArray(Charsets.UTF_8)
     }
 
     private fun downlevelLegacyJs(bytes: ByteArray): ByteArray {
@@ -1633,6 +1659,13 @@ fun KioskScreen(
     val chromeMajor = remember { detectChromeMajor(context) }
 
     val appVersionLabel = remember {
+        val widthDp = try {
+            val dm = context.resources.displayMetrics
+            if (dm.density > 0f) (dm.widthPixels / dm.density).toInt() else 0
+        } catch (_: Exception) {
+            0
+        }
+        val widthSuffix = if (widthDp > 0) " • ${widthDp}dp" else ""
         try {
             val pInfo = context.packageManager.getPackageInfo(context.packageName, 0)
             val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1641,9 +1674,9 @@ fun KioskScreen(
                 @Suppress("DEPRECATION")
                 pInfo.versionCode.toLong()
             }
-            "v${pInfo.versionName ?: "2.0"} (Kod: $code) • Android ${Build.VERSION.RELEASE} • WebView ${if (chromeMajor > 0) "Chrome/$chromeMajor" else "?"}"
+            "v${pInfo.versionName ?: "2.0"} (Kod: $code) • Android ${Build.VERSION.RELEASE} • WebView ${if (chromeMajor > 0) "Chrome/$chromeMajor" else "?"}$widthSuffix"
         } catch (_: Exception) {
-            "v2.0 • Android ${Build.VERSION.RELEASE}"
+            "v2.0 • Android ${Build.VERSION.RELEASE}$widthSuffix"
         }
     }
 
@@ -1860,6 +1893,7 @@ fun KioskScreen(
                     settings.cacheMode = WebSettings.LOAD_DEFAULT
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
+                    settings.textZoom = 100
                     settings.displayZoomControls = false
                     settings.setSupportZoom(false)
                     try {
