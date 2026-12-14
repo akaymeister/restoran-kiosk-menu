@@ -34,7 +34,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,13 +43,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -132,11 +133,11 @@ class MainActivity : ComponentActivity() {
         private const val KEY_ADMIN_PIN = "admin_pin_v2"
         private const val KEY_UPDATE_URL = "update_apk_url_v2"
         private const val KEY_SCREEN_TIMEOUT_SEC = "screen_timeout_sec_v2"
-        private const val DEFAULT_URL = "https://www.simitcay.online/tablet.html"
+        private const val DEFAULT_URL = "https://www.caddesimit.com/kiosk"
         private const val DEFAULT_PIN = "1234"
         private const val DEFAULT_SCREEN_TIMEOUT_SEC = 30
         private const val DEFAULT_UPDATE_URL =
-            "https://github.com/akaymeister/restoran-kiosk-menu/releases/latest/download/SimitCay-Menu.apk"
+            "https://github.com/akaymeister/restoran-kiosk-menu/releases/latest/download/CaddeSimit-Kiosk.apk"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -377,7 +378,11 @@ class MainActivity : ComponentActivity() {
         val uri = Uri.parse(withScheme)
         val host = uri.host?.lowercase() ?: ""
         val path = uri.path ?: ""
-        if (host.endsWith("simitcay.online") &&
+        // Eski simitcay.online adresini otomatik olarak yeni Cadde Simit Kiosk adresine geçir
+        if (host.endsWith("simitcay.online")) {
+            return DEFAULT_URL
+        }
+        if (host.endsWith("caddesimit.com") &&
             (path.isEmpty() || path == "/" || path == "/index.html" || path == "/index.php")
         ) {
             return DEFAULT_URL
@@ -385,14 +390,28 @@ class MainActivity : ComponentActivity() {
         return withScheme
     }
 
-    private fun getSavedUrl(): String = normalizeMenuUrl(prefs.getString(KEY_MENU_URL, DEFAULT_URL) ?: DEFAULT_URL)
+    private fun getSavedUrl(): String {
+        val raw = prefs.getString(KEY_MENU_URL, DEFAULT_URL) ?: DEFAULT_URL
+        val normalized = normalizeMenuUrl(raw)
+        if (normalized != raw) {
+            saveUrl(normalized)
+        }
+        return normalized
+    }
     private fun saveUrl(url: String) = prefs.edit().putString(KEY_MENU_URL, url).apply()
 
     private fun getSavedPin(): String = prefs.getString(KEY_ADMIN_PIN, DEFAULT_PIN) ?: DEFAULT_PIN
     private fun savePin(pin: String) = prefs.edit().putString(KEY_ADMIN_PIN, pin).apply()
 
-    private fun getSavedUpdateUrl(): String =
-        prefs.getString(KEY_UPDATE_URL, DEFAULT_UPDATE_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_UPDATE_URL
+    private fun getSavedUpdateUrl(): String {
+        val raw = prefs.getString(KEY_UPDATE_URL, DEFAULT_UPDATE_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_UPDATE_URL
+        return if (raw.contains("SimitCay-Menu.apk")) {
+            saveUpdateUrl(DEFAULT_UPDATE_URL)
+            DEFAULT_UPDATE_URL
+        } else {
+            raw
+        }
+    }
     private fun saveUpdateUrl(url: String) = prefs.edit().putString(KEY_UPDATE_URL, url).apply()
 
     private fun getSavedScreenTimeoutSec(): Int =
@@ -418,9 +437,9 @@ private fun isNetworkAvailable(context: Context): Boolean {
 
 private object KioskTlsHelper {
     @Volatile
-    var simitcayVerifiedByOkHttp: Boolean = false
+    var kioskHostVerifiedByOkHttp: Boolean = false
 
-    // Sectigo Public Server Authentication Root R46 (simitcay.online için eski Android 7-13 uyumu)
+    // Sectigo Public Server Authentication Root R46 (eski Android 7-13 uyumu)
     private const val SECTIGO_ROOT_R46_PEM =
         "-----BEGIN CERTIFICATE-----\n" +
         "MIIFijCCA3KgAwIBAgIQdY39i658BwD6qSWn4cetFDANBgkqhkiG9w0BAQwFADBf\n" +
@@ -671,10 +690,11 @@ private fun createResilientOkHttpClient(
 }
 
 /**
- * Önbellek-Öncelikli (Cache-First) + Arka Plan Senkronizasyonlu Kiosk Önbelleği.
- * - Çekirdek paket tamamsa menüyü diskten anında (0 ms) açar, zayıf Wi-Fi'de takılmaz.
- * - İndirilen HTML/JS/CSS dosyalarını doğrulamadan önbelleğe yazmaz (bozuk/boş sayfa engeli).
- * - Arka planda kiosk-sync.php veya api.php?action=menu (revision) kontrol edip değişiklik varsa sessizce günceller.
+ * Cadde Simit Kiosk — Önbellek-Öncelikli (Cache-First) + ETag Senkronizasyonlu Kiosk Önbelleği.
+ * - www.caddesimit.com/kiosk React/Vite arayüzünü, tüm JS/CSS parçalarını ve /api/public/catalog verisini
+ *   diskte saklar; zayıf Wi-Fi veya kesintide anında açılır.
+ * - Arka planda ETag (If-None-Match / 304) ile değişiklik kontrolü yapar; değişiklik varsa veya yönetici
+ *   "Menüyü Güncelle (Şimdi Çek)" butonuna bastığında güncel sürümü indirip uygular.
  */
 private class OfflineMenuCache(
     context: Context,
@@ -684,10 +704,10 @@ private class OfflineMenuCache(
     private val onChallengeModeChanged: (Boolean) -> Unit
 ) {
     private val appContext = context.applicationContext
-    private val cacheDir = File(context.filesDir, "offline_menu_cache").apply { mkdirs() }
-    private val syncPrefs = appContext.getSharedPreferences("kiosk_sync_meta_v1", Context.MODE_PRIVATE)
+    private val cacheDir = File(context.filesDir, "cadde_kiosk_cache_v2").apply { mkdirs() }
+    private val syncPrefs = appContext.getSharedPreferences("cadde_kiosk_sync_v2", Context.MODE_PRIVATE)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val httpClient = createResilientOkHttpClient(connectSec = 12, readSec = 30)
+    private val httpClient = createResilientOkHttpClient(connectSec = 15, readSec = 45)
     private val fontsClient = createResilientOkHttpClient(connectSec = 4, readSec = 5)
     private val isSyncing = AtomicBoolean(false)
     private val syncLock = Any()
@@ -710,6 +730,17 @@ private class OfflineMenuCache(
         private set
     @Volatile private var challengePassThroughUntilMs: Long = 0L
 
+    init {
+        // Eski simitcay.online önbelleğini temizle
+        try {
+            val legacyDir = File(context.filesDir, "offline_menu_cache")
+            if (legacyDir.exists()) {
+                legacyDir.deleteRecursively()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun isChallengePassThroughActive(): Boolean =
         SystemClock.elapsedRealtime() < challengePassThroughUntilMs
 
@@ -724,25 +755,17 @@ private class OfflineMenuCache(
     }
 
     companion object {
-        private const val KEY_SYNC_TAG = "sync_tag_v1"
-        private const val KEY_SYNC_VERSION = "sync_version_v1"
-        private const val KEY_IMAGES_SYNCED_ONCE = "images_synced_once_v1"
-        private const val KEY_MANIFEST_IMG_KEYS = "manifest_img_keys_v1"
-        private const val CANONICAL_HOST = "www.simitcay.online"
-        private val CORE_FALLBACK_URLS = listOf(
-            "https://www.simitcay.online/tablet.html",
-            "https://www.simitcay.online/menu-data.php",
-            "https://www.simitcay.online/menu-ui.js",
-            "https://www.simitcay.online/tablet.js",
-            "https://www.simitcay.online/tablet.css"
-        )
+        private const val KEY_HTML_ETAG = "html_etag_v2"
+        private const val KEY_CATALOG_ETAG = "catalog_etag_v2"
+        private const val KEY_SYNC_VERSION = "sync_version_v2"
+        private const val CANONICAL_HOST = "www.caddesimit.com"
+        private const val DEFAULT_KIOSK_URL = "https://www.caddesimit.com/kiosk"
+        private const val CATALOG_API_URL = "https://www.caddesimit.com/api/public/catalog"
     }
 
     fun cachedFileCount(): Int {
         return cacheDir.listFiles { _, name -> name.endsWith(".bin") }?.size ?: 0
     }
-
-    fun currentSyncTag(): String = syncPrefs.getString(KEY_SYNC_TAG, "") ?: ""
 
     fun currentSyncVersion(): Long = syncPrefs.getLong(KEY_SYNC_VERSION, 0L)
 
@@ -757,15 +780,24 @@ private class OfflineMenuCache(
 
     private fun canonicalFallbackUrl(uri: Uri): String {
         val rawHost = uri.host?.lowercase() ?: CANONICAL_HOST
-        val normHost = if (rawHost == "simitcay.online" || rawHost == "www.simitcay.online") CANONICAL_HOST else rawHost
-        val path = uri.path?.takeIf { it.isNotBlank() } ?: "/tablet.html"
-        val queryParts = mutableListOf<String>()
-        uri.getQueryParameter("action")?.takeIf { it.isNotBlank() }?.let { queryParts.add("action=$it") }
-        uri.getQueryParameter("icon")?.takeIf { it.isNotBlank() }?.let { queryParts.add("icon=$it") }
-        return if (queryParts.isNotEmpty()) {
-            "https://$normHost$path?${queryParts.joinToString("&")}"
+        val normHost = if (rawHost == "caddesimit.com" || rawHost == "www.caddesimit.com") CANONICAL_HOST else rawHost
+        val rawPath = uri.path?.takeIf { it.isNotBlank() } ?: "/kiosk"
+        val normPath = when {
+            rawPath == "/" -> "/kiosk"
+            rawPath.length > 1 && rawPath.endsWith("/") -> rawPath.trimEnd('/')
+            else -> rawPath
+        }
+        val queryNames = try { uri.queryParameterNames } catch (_: Exception) { emptySet() }
+        val kept = queryNames
+            .filter { it != "_ts" && it != "masa" && it != "alan" }
+            .sorted()
+            .mapNotNull { name ->
+                uri.getQueryParameter(name)?.let { v -> "$name=$v" }
+            }
+        return if (kept.isNotEmpty() && normPath != "/kiosk") {
+            "https://$normHost$normPath?${kept.joinToString("&")}"
         } else {
-            "https://$normHost$path"
+            "https://$normHost$normPath"
         }
     }
 
@@ -778,30 +810,30 @@ private class OfflineMenuCache(
 
     private fun isValidPayload(path: String, bytes: ByteArray): Boolean {
         if (bytes.isEmpty()) return false
-        val lowPath = path.lowercase()
+        val lowPath = path.lowercase().trimEnd('/')
         val headLen = minOf(bytes.size, 8192)
         val sample = bytes.copyOfRange(0, headLen).toString(Charsets.UTF_8)
         val trimmed = sample.trimStart()
         return when {
-            lowPath.endsWith("tablet.html") ->
-                sample.contains("id=\"gate\"") || sample.contains("id='gate'")
-            lowPath.contains("menu-data.php") ->
-                !trimmed.startsWith("<") && sample.contains("MENU_DATA")
-            lowPath.endsWith("menu-ui.js") ->
-                !trimmed.startsWith("<") && sample.contains("menuUnitLabel")
-            lowPath.endsWith("tablet.js") ->
-                !trimmed.startsWith("<") && sample.contains("renderGate")
-            lowPath.endsWith(".js") ->
+            lowPath == "" || lowPath == "/kiosk" || lowPath.endsWith(".html") ->
+                (sample.contains("id=\"root\"") || sample.contains("id='root'")) &&
+                    sample.contains("<script", ignoreCase = true)
+            lowPath.contains("/api/public/catalog") ->
+                trimmed.startsWith("{") &&
+                    (sample.contains("\"categories\"") || sample.contains("\"menuItems\"") || sample.contains("\"ok\""))
+            lowPath.startsWith("/api/") ->
+                trimmed.startsWith("{") || trimmed.startsWith("[")
+            lowPath.endsWith(".js") || lowPath.endsWith(".mjs") ->
                 !trimmed.startsWith("<")
             lowPath.endsWith(".css") ->
                 !trimmed.startsWith("<!doctype", ignoreCase = true) &&
                     !trimmed.startsWith("<html", ignoreCase = true)
-            lowPath.contains("api.php") || lowPath.contains("kiosk-sync.php") ->
-                trimmed.startsWith("{") || trimmed.startsWith("[")
-            lowPath.endsWith(".png") || lowPath.endsWith(".jpg") || lowPath.endsWith(".jpeg") || lowPath.endsWith(".webp") || lowPath.contains("site-logo.php") ->
+            lowPath.endsWith(".png") || lowPath.endsWith(".jpg") || lowPath.endsWith(".jpeg") || lowPath.endsWith(".webp") || lowPath.endsWith(".ico") ->
                 bytes.size >= 64 &&
                     !trimmed.startsWith("<!doctype", ignoreCase = true) &&
                     !trimmed.startsWith("<html", ignoreCase = true)
+            lowPath.endsWith(".svg") ->
+                sample.contains("<svg", ignoreCase = true)
             else -> true
         }
     }
@@ -811,17 +843,16 @@ private class OfflineMenuCache(
         val head = bytes.copyOfRange(0, minOf(bytes.size, 4096))
             .toString(Charsets.UTF_8)
             .lowercase(java.util.Locale.ROOT)
+        if (head.contains("id=\"root\"") || head.contains("id='root'")) return false
         return head.contains("<!doctype") ||
             head.contains("<html") ||
             head.contains("<head") ||
-            head.contains("<title") ||
-            head.contains("<script") ||
-            head.contains("<body")
+            head.contains("<title")
     }
 
     private fun describeInvalidPayload(path: String, bytes: ByteArray?): String {
         if (bytes == null || bytes.isEmpty()) return "Boş yanıt (0B)"
-        val shortPath = path.substringAfterLast('/').ifBlank { "sayfa" }
+        val shortPath = path.substringAfterLast('/').ifBlank { "kiosk" }
         val head = bytes.copyOfRange(0, minOf(bytes.size, 2048)).toString(Charsets.UTF_8)
         val titleMatch = Regex(
             "<title[^>]*>(.*?)</title>",
@@ -851,24 +882,32 @@ private class OfflineMenuCache(
     }
 
     fun hasCompleteOfflineBundle(): Boolean {
-        return CORE_FALLBACK_URLS.all { url -> hasValidCachedFile(url) }
-    }
-
-    fun hasCachedMenu(url: String): Boolean {
-        return hasCompleteOfflineBundle()
+        val htmlFile = File(cacheDir, canonicalKeyForUrl(DEFAULT_KIOSK_URL) + ".bin")
+        if (!htmlFile.exists() || htmlFile.length() <= 0L) return false
+        val htmlBytes = try { htmlFile.readBytes() } catch (_: Exception) { return false }
+        if (!isValidPayload("/kiosk", htmlBytes)) return false
+        if (!hasValidCachedFile(CATALOG_API_URL)) return false
+        val html = htmlBytes.toString(Charsets.UTF_8)
+        val entryMatch = Regex("<script[^>]+src=\"([^\"]+\\.js(?:\\?[^\"]*)?)\"").find(html)
+        val entrySrc = entryMatch?.groupValues?.getOrNull(1)?.trim() ?: ""
+        if (entrySrc.isNotEmpty() && entrySrc.startsWith("/")) {
+            val entryUrl = "https://$CANONICAL_HOST$entrySrc"
+            if (!hasValidCachedFile(entryUrl)) return false
+        }
+        return true
     }
 
     fun loadCachedHtml(url: String): String? {
         if (!hasCompleteOfflineBundle()) return null
         val candidates = listOf(
             canonicalKeyForUrl(url),
-            canonicalKeyForUrl("https://www.simitcay.online/tablet.html")
+            canonicalKeyForUrl(DEFAULT_KIOSK_URL)
         ).distinct()
         for (key in candidates) {
             val f = File(cacheDir, "$key.bin")
             if (f.exists()) {
                 val raw = f.readBytes()
-                if (isValidPayload("/tablet.html", raw)) {
+                if (isValidPayload("/kiosk", raw)) {
                     lastMainFrameLoaded = true
                     return injectPolyfill(raw).toString(Charsets.UTF_8)
                 }
@@ -883,20 +922,20 @@ private class OfflineMenuCache(
         val uri = request.url ?: return false
         val host = uri.host?.lowercase() ?: return false
         if (host == "fonts.googleapis.com" || host == "fonts.gstatic.com") return true
-        if (!host.endsWith("simitcay.online")) return false
+        if (!host.endsWith("caddesimit.com")) return false
         val path = uri.path?.lowercase() ?: ""
         if (path.endsWith(".mp4") || path.endsWith(".webm")) return false
         return true
     }
 
-    private fun buildBrowserRequest(fullUrl: String, path: String): Request {
+    private fun buildBrowserRequest(fullUrl: String, path: String, ifNoneMatch: String? = null): Request {
         val low = path.lowercase()
         val accept = when {
-            low.endsWith(".html") || low.isEmpty() || low == "/" ->
+            low == "/kiosk" || low == "/" || low.isEmpty() || low.endsWith(".html") ->
                 "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8"
-            low.contains("api.php") || low.contains("kiosk-sync.php") ->
+            low.startsWith("/api/") ->
                 "application/json,text/plain,*/*;q=0.8"
-            low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp") || low.contains("site-logo.php") ->
+            low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp") ->
                 "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
             else -> "*/*"
         }
@@ -904,39 +943,58 @@ private class OfflineMenuCache(
             .url(fullUrl)
             .header("User-Agent", browserUserAgent)
             .header("Accept", accept)
-            .header("Accept-Language", "tr-TR,tr;q=0.9,uz;q=0.8,en-US;q=0.7,en;q=0.6")
-        if (!low.endsWith("tablet.html")) {
-            rb.header("Referer", "https://$CANONICAL_HOST/tablet.html")
+            .header("Accept-Language", "tr-TR,tr;q=0.9,uz;q=0.8,ru;q=0.7,en-US;q=0.6,en;q=0.5")
+        if (low != "/kiosk") {
+            rb.header("Referer", DEFAULT_KIOSK_URL)
+        }
+        if (!ifNoneMatch.isNullOrBlank()) {
+            rb.header("If-None-Match", ifNoneMatch)
         }
         return rb.build()
     }
 
+    private data class FetchOutcome(
+        val bytes: ByteArray? = null,
+        val mime: String = "",
+        val etag: String? = null,
+        val notModified: Boolean = false,
+        val error: String? = null
+    )
+
     private fun fetchValidatedFromNetwork(
         fullUrl: String,
         path: String,
-        maxAttempts: Int
-    ): Pair<Pair<ByteArray, String>?, String?> {
+        maxAttempts: Int,
+        ifNoneMatch: String? = null
+    ): FetchOutcome {
         var lastErr: String? = null
         val uri = Uri.parse(fullUrl)
         val host = uri.host?.lowercase() ?: ""
         for (attempt in 1..maxAttempts) {
             try {
-                val okReq = buildBrowserRequest(fullUrl, path)
+                val okReq = buildBrowserRequest(fullUrl, path, ifNoneMatch = ifNoneMatch)
                 httpClient.newCall(okReq).execute().use { resp ->
-                    if (host.endsWith("simitcay.online")) {
-                        KioskTlsHelper.simitcayVerifiedByOkHttp = true
+                    if (host.endsWith("caddesimit.com")) {
+                        KioskTlsHelper.kioskHostVerifiedByOkHttp = true
+                    }
+                    if (resp.code == 304) {
+                        return FetchOutcome(notModified = true, etag = resp.header("ETag") ?: ifNoneMatch)
                     }
                     if (resp.isSuccessful) {
                         val bytes = resp.body?.bytes()
                         if (bytes != null && isValidPayload(path, bytes)) {
                             val mime = resp.header("Content-Type")?.substringBefore(";")?.trim()
                                 ?.takeIf { it.isNotBlank() } ?: guessMimeType(uri)
-                            return Pair(Pair(bytes, mime), null)
+                            return FetchOutcome(
+                                bytes = bytes,
+                                mime = mime,
+                                etag = resp.header("ETag")
+                            )
                         } else {
                             if (isSecurityChallengeHtml(bytes)) {
                                 lastWasSecurityChallenge = true
                                 lastErr = describeInvalidPayload(path, bytes)
-                                return Pair(null, lastErr)
+                                return FetchOutcome(error = lastErr)
                             }
                             lastErr = describeInvalidPayload(path, bytes)
                         }
@@ -945,7 +1003,7 @@ private class OfflineMenuCache(
                         if (resp.code in listOf(403, 429, 503) && isSecurityChallengeHtml(errBytes)) {
                             lastWasSecurityChallenge = true
                             lastErr = "Güvenlik doğrulaması (HTTP ${resp.code})"
-                            return Pair(null, lastErr)
+                            return FetchOutcome(error = lastErr)
                         }
                         lastErr = "HTTP ${resp.code}"
                     }
@@ -961,31 +1019,25 @@ private class OfflineMenuCache(
                 }
             }
         }
-        return Pair(null, lastErr)
+        return FetchOutcome(error = lastErr)
     }
 
     private fun downloadAndCacheUrl(url: String, cacheBust: Boolean = false): ByteArray? {
         val uri = Uri.parse(url)
         val path = uri.path?.lowercase() ?: ""
         val fetchUrl = if (cacheBust) appendCacheBuster(url) else url
-        val (result, err) = fetchValidatedFromNetwork(fetchUrl, path, maxAttempts = 2)
-        if (result != null) {
-            val (bytes, mime) = result
-            save(canonicalKeyForUrl(url), bytes, mime)
-            return bytes
+        val outcome = fetchValidatedFromNetwork(fetchUrl, path, maxAttempts = 2)
+        if (outcome.bytes != null) {
+            save(canonicalKeyForUrl(url), outcome.bytes, outcome.mime)
+            return outcome.bytes
         }
-        if (err != null) {
+        if (outcome.error != null) {
             val shortName = path.substringAfterLast('/').ifBlank { "dosya" }
-            lastSubresourceError = "$shortName: $err"
+            lastSubresourceError = "$shortName: ${outcome.error}"
         }
         return null
     }
 
-    /**
-     * Arka planda veya yönetici acil güncellemesiyle sürüm kontrolü yapar (kiosk-sync.php + ?mode=manifest
-     * ile hash bazlı artımlı senkronizasyon; yoksa api.php?action=menu revision yedek akışı).
-     * Tüm simitcay.online dosyalarını tek bir kanonik anahtar altında saklar.
-     */
     fun syncInBackgroundIfNeeded(
         force: Boolean = false,
         onProgress: ((String) -> Unit)? = null
@@ -1034,309 +1086,182 @@ private class OfflineMenuCache(
             notifyProgress("Sunucu kontrol ediliyor...")
         }
 
-        val localVersion = currentSyncVersion()
-        val localTag = currentSyncTag()
-        var remoteTag: String? = null
-        var remoteVersion = 0L
-        var useManifestApi = false
-        var hitChallenge = false
-        var lastConnErr: String? = null
-
-        // 1) Hafif sürüm kontrolü: kiosk-sync.php?since=<localVersion>&_ts=...
-        try {
-            val syncUrl = "https://$CANONICAL_HOST/kiosk-sync.php?since=$localVersion&_ts=${System.currentTimeMillis()}"
-            val req = buildBrowserRequest(syncUrl, "/kiosk-sync.php")
-            httpClient.newCall(req).execute().use { resp ->
-                val rawBytes = resp.body?.bytes()
-                if (resp.isSuccessful && rawBytes != null) {
-                    val body = rawBytes.toString(Charsets.UTF_8).trim()
-                    if (body.startsWith("{")) {
-                        val json = JSONObject(body)
-                        val ver = json.optLong("version", -1L)
-                        val assetsHash = json.optString("assets_hash", "").trim()
-                        val upd = json.optString("updated_at", "").trim()
-                        if (ver >= 0L) {
-                            useManifestApi = true
-                            remoteVersion = ver
-                            remoteTag = if (assetsHash.isNotEmpty()) "sync:$ver:$assetsHash" else "sync:$ver:$upd"
-                            KioskTlsHelper.simitcayVerifiedByOkHttp = true
-                            mainHandler.post { onConnectionStatusChanged(true) }
-                        }
-                    } else if (isSecurityChallengeHtml(rawBytes)) {
-                        hitChallenge = true
-                    } else {
-                        lastConnErr = describeInvalidPayload("/kiosk-sync.php", rawBytes)
-                    }
-                } else if (rawBytes != null && isSecurityChallengeHtml(rawBytes)) {
-                    hitChallenge = true
-                } else {
-                    lastConnErr = "HTTP ${resp.code}"
-                }
-            }
-        } catch (e: Exception) {
-            lastConnErr = "Bağlantı hatası (${e.javaClass.simpleName})"
-            lastSyncStatus = lastConnErr!!
-        }
-
-        // 2) kiosk-sync.php erişilemezse yedek olarak api.php?action=menu revision kontrol et
-        if (!useManifestApi && !hitChallenge) {
-            try {
-                val apiCanonical = "https://$CANONICAL_HOST/api.php?action=menu"
-                val apiFetch = appendCacheBuster(apiCanonical)
-                val req = buildBrowserRequest(apiFetch, "/api.php")
-                httpClient.newCall(req).execute().use { resp ->
-                    val bytes = resp.body?.bytes()
-                    if (resp.isSuccessful && bytes != null && isValidPayload("/api.php", bytes)) {
-                        val body = bytes.toString(Charsets.UTF_8)
-                        val json = JSONObject(body)
-                        val rev = json.optLong("revision", -1L)
-                        if (rev >= 0L) {
-                            remoteTag = "rev:$rev"
-                        }
-                        save(canonicalKeyForUrl(apiCanonical), bytes, "application/json")
-                        KioskTlsHelper.simitcayVerifiedByOkHttp = true
-                        mainHandler.post { onConnectionStatusChanged(true) }
-                    } else if (bytes != null && isSecurityChallengeHtml(bytes)) {
-                        hitChallenge = true
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        if (hitChallenge) {
-            lastSyncBlockedByChallenge = true
-            lastSyncStatus = "Güvenlik doğrulaması gerekli (çerez yenilenecek)"
-            return false
-        }
-
-        if (useManifestApi || remoteTag != null) {
-            lastSyncBlockedByChallenge = false
-        }
-
         val bundleComplete = hasCompleteOfflineBundle()
-        val imagesSyncedOnce = syncPrefs.getBoolean(KEY_IMAGES_SYNCED_ONCE, false)
-        val needsSync = force ||
-            !bundleComplete ||
-            (useManifestApi && !imagesSyncedOnce) ||
-            (remoteTag != null && remoteTag != localTag)
-        if (!needsSync) {
-            if (useManifestApi && remoteVersion > 0L) {
-                lastSyncStatus = "Güncel (v$remoteVersion)"
-            }
+        val prevHtmlEtag = syncPrefs.getString(KEY_HTML_ETAG, null)
+        val prevCatalogEtag = syncPrefs.getString(KEY_CATALOG_ETAG, null)
+        var currentVer = currentSyncVersion()
+        var anyChanged = false
+        var updatedCount = 0
+
+        // 1) /kiosk HTML kontrolü (ETag / 304)
+        val htmlIfNoneMatch = if (!force && bundleComplete) prevHtmlEtag else null
+        val htmlFetchUrl = if (force) appendCacheBuster(DEFAULT_KIOSK_URL) else DEFAULT_KIOSK_URL
+        val htmlOutcome = fetchValidatedFromNetwork(
+            fullUrl = htmlFetchUrl,
+            path = "/kiosk",
+            maxAttempts = 2,
+            ifNoneMatch = htmlIfNoneMatch
+        )
+
+        if (lastWasSecurityChallenge) {
+            lastSyncBlockedByChallenge = true
+            lastSyncStatus = "Güvenlik doğrulaması gerekli"
             return false
         }
 
-        // 3A) kiosk-sync.php?mode=manifest ile hash bazlı çekirdek + ürün görseli senkronizasyonu
-        if (useManifestApi) {
-            notifyProgress("Menü listesi indiriliyor...")
-            val manifestUrl = "https://$CANONICAL_HOST/kiosk-sync.php?mode=manifest&_ts=${System.currentTimeMillis()}"
-            val (mRes, mErr) = fetchValidatedFromNetwork(manifestUrl, "/kiosk-sync.php", maxAttempts = 2)
-            if (mRes != null) {
-                val manifestJson = JSONObject(mRes.first.toString(Charsets.UTF_8))
-                val manifestVer = manifestJson.optLong("version", remoteVersion)
-                val manifestHash = manifestJson.optString("assets_hash", "").trim()
-                val finalTag = if (manifestHash.isNotEmpty()) "sync:$manifestVer:$manifestHash" else remoteTag
-
-                var anyChanged = false
-                var updatedCount = 0
-                var allCoreOk = true
-                val coreFiles = manifestJson.optJSONArray("core_files")
-                val coreItems = mutableListOf<Pair<String, String>>()
-                if (coreFiles != null) {
-                    for (i in 0 until coreFiles.length()) {
-                        val item = coreFiles.optJSONObject(i) ?: continue
-                        val url = item.optString("url", "").trim()
-                        val remoteHash = item.optString("hash", "").trim()
-                        if (url.isNotEmpty() && !url.contains("analytics.js")) {
-                            coreItems.add(url to remoteHash)
-                        }
-                    }
+        val htmlBytes: ByteArray? = when {
+            htmlOutcome.bytes != null -> {
+                save(canonicalKeyForUrl(DEFAULT_KIOSK_URL), htmlOutcome.bytes, htmlOutcome.mime)
+                if (!htmlOutcome.etag.isNullOrBlank()) {
+                    syncPrefs.edit().putString(KEY_HTML_ETAG, htmlOutcome.etag).apply()
                 }
-                for (idx in coreItems.indices) {
-                    val (url, remoteHash) = coreItems[idx]
-                    val key = canonicalKeyForUrl(url)
-                    val hashPrefKey = "h_$key"
-                    val storedHash = syncPrefs.getString(hashPrefKey, "") ?: ""
-                    val validOnDisk = hasValidCachedFile(url)
-                    if (force || remoteHash.isEmpty() || storedHash != remoteHash || !validOnDisk) {
-                        notifyProgress("Menü dosyaları indiriliyor (${idx + 1}/${coreItems.size})...")
-                        lastWasSecurityChallenge = false
-                        val res = downloadAndCacheUrl(url, cacheBust = force)
-                        if (res != null) {
-                            anyChanged = true
-                            updatedCount++
-                            if (remoteHash.isNotEmpty()) {
-                                syncPrefs.edit().putString(hashPrefKey, remoteHash).apply()
-                            }
-                        } else {
-                            if (lastWasSecurityChallenge) {
-                                lastSyncBlockedByChallenge = true
-                                lastSyncStatus = "Güvenlik doğrulaması gerekli (dosya)"
-                                return false
-                            }
-                            val low = url.lowercase()
-                            if (low.endsWith("tablet.html") || low.contains("menu-data.php") || low.endsWith("menu-ui.js") || low.endsWith("tablet.js") || low.endsWith("tablet.css")) {
-                                allCoreOk = false
-                            }
-                        }
-                        try {
-                            Thread.sleep(30)
-                        } catch (_: InterruptedException) {
-                            break
-                        }
-                    }
+                if (htmlOutcome.etag == null || htmlOutcome.etag != prevHtmlEtag || !bundleComplete) {
+                    anyChanged = true
+                    updatedCount++
                 }
-
-                val imagesArr = manifestJson.optJSONArray("images")
-                val activeImgKeys = mutableSetOf<String>()
-                var failedImages = 0
-                var downloadedImages = 0
-                if (imagesArr != null) {
-                    notifyProgress("Ürün görselleri kontrol ediliyor...")
-                    for (i in 0 until imagesArr.length()) {
-                        val item = imagesArr.optJSONObject(i) ?: continue
-                        val url = item.optString("url", "").trim()
-                        val remoteHash = item.optString("hash", "").trim()
-                        if (url.isEmpty()) continue
-                        val key = canonicalKeyForUrl(url)
-                        activeImgKeys.add(key)
-                        val hashPrefKey = "h_$key"
-                        val storedHash = syncPrefs.getString(hashPrefKey, "") ?: ""
-                        val imgFile = File(cacheDir, "$key.bin")
-                        val exists = imgFile.exists() && imgFile.length() >= 64L
-                        if (remoteHash.isEmpty() || storedHash != remoteHash || !exists) {
-                            lastWasSecurityChallenge = false
-                            val res = downloadAndCacheUrl(url, cacheBust = force)
-                            if (res != null) {
-                                anyChanged = true
-                                updatedCount++
-                                downloadedImages++
-                                notifyProgress("Görseller indiriliyor ($downloadedImages)...")
-                                if (remoteHash.isNotEmpty()) {
-                                    syncPrefs.edit().putString(hashPrefKey, remoteHash).apply()
-                                }
-                            } else {
-                                if (lastWasSecurityChallenge) {
-                                    lastSyncBlockedByChallenge = true
-                                    lastSyncStatus = "Güvenlik doğrulaması gerekli (görsel)"
-                                    return false
-                                }
-                                failedImages++
-                            }
-                            try {
-                                Thread.sleep(45)
-                            } catch (_: InterruptedException) {
-                                break
-                            }
-                        }
-                    }
-                    val prevKeys = syncPrefs.getStringSet(KEY_MANIFEST_IMG_KEYS, emptySet()) ?: emptySet()
-                    val staleKeys = prevKeys - activeImgKeys
-                    if (staleKeys.isNotEmpty()) {
-                        val cleanEd = syncPrefs.edit()
-                        staleKeys.forEach { oldKey ->
-                            try {
-                                File(cacheDir, "$oldKey.bin").delete()
-                                File(cacheDir, "$oldKey.mime").delete()
-                                cleanEd.remove("h_$oldKey")
-                            } catch (_: Exception) {
-                            }
-                        }
-                        cleanEd.apply()
-                    }
-                    syncPrefs.edit().putStringSet(KEY_MANIFEST_IMG_KEYS, HashSet(activeImgKeys)).apply()
-                }
-
-                // Canlı api.php?action=menu önbelleğini de tazele (refreshBoard eski JSON görmesin)
-                if (anyChanged || force) {
-                    notifyProgress("Canlı menü verisi güncelleniyor...")
-                    downloadAndCacheUrl("https://$CANONICAL_HOST/api.php?action=menu", cacheBust = force)
-                }
-
-                if (allCoreOk && hasCompleteOfflineBundle()) {
-                    lastSubresourceError = null
-                    lastSyncBlockedByChallenge = false
-                    val ed = syncPrefs.edit()
-                    if (manifestVer > 0L) ed.putLong(KEY_SYNC_VERSION, manifestVer)
-                    if (failedImages == 0) {
-                        ed.putBoolean(KEY_IMAGES_SYNCED_ONCE, true)
-                        if (finalTag != null) ed.putString(KEY_SYNC_TAG, finalTag)
-                        lastSyncStatus = if (updatedCount > 0) "v$manifestVer • $updatedCount dosya güncellendi" else "Güncel (v$manifestVer)"
-                    } else {
-                        lastSyncStatus = "v$manifestVer indirildi ($failedImages görsel tekrar denenecek)"
-                    }
-                    ed.apply()
-                    return anyChanged || force
-                }
-                lastSyncStatus = "Çekirdek dosya eksik (${lastSubresourceError ?: "tekrar denenecek"})"
+                mainHandler.post { onConnectionStatusChanged(true) }
+                htmlOutcome.bytes
+            }
+            htmlOutcome.notModified -> {
+                mainHandler.post { onConnectionStatusChanged(true) }
+                val f = File(cacheDir, canonicalKeyForUrl(DEFAULT_KIOSK_URL) + ".bin")
+                if (f.exists()) try { f.readBytes() } catch (_: Exception) { null } else null
+            }
+            else -> {
+                lastSyncStatus = "Sunucu hatası (${htmlOutcome.error ?: "bağlantı yok"})"
+                mainHandler.post { onConnectionStatusChanged(false) }
                 return false
+            }
+        }
+
+        if (htmlBytes == null) {
+            lastSyncStatus = "Kiosk sayfası alınamadı"
+            return false
+        }
+
+        // 2) HTML içindeki Vite JS/CSS/görsel dosyalarını + lazy chunk'ları önbellekle
+        val htmlText = htmlBytes.toString(Charsets.UTF_8)
+        val assetUrls = linkedSetOf<String>()
+        val htmlAssetRegex = Regex("(?:src|href)=\"(/[^\"]+\\.(?:js|mjs|css|png|jpg|jpeg|webp|svg|ico)(?:\\?[^\"]*)?)\"")
+        htmlAssetRegex.findAll(htmlText).forEach { m ->
+            val rel = m.groupValues.getOrNull(1)?.trim() ?: ""
+            if (rel.isNotEmpty()) {
+                assetUrls.add("https://$CANONICAL_HOST$rel")
+            }
+        }
+
+        val entryJsUrl = assetUrls.firstOrNull { it.contains("/assets/index-") && it.endsWith(".js") }
+        val discoveredLazyAssets = linkedSetOf<String>()
+        if (entryJsUrl != null) {
+            val entryBytes = if (!force && hasValidCachedFile(entryJsUrl)) {
+                try { File(cacheDir, canonicalKeyForUrl(entryJsUrl) + ".bin").readBytes() } catch (_: Exception) { null }
             } else {
-                if (lastWasSecurityChallenge) {
-                    lastSyncBlockedByChallenge = true
-                    lastSyncStatus = "Güvenlik doğrulaması gerekli (manifest)"
-                } else {
-                    lastSyncStatus = "Manifest alınamadı (${mErr ?: "hata"})"
+                notifyProgress("Uygulama dosyaları indiriliyor...")
+                val b = downloadAndCacheUrl(entryJsUrl, cacheBust = false)
+                if (b != null) {
+                    anyChanged = true
+                    updatedCount++
                 }
-                return false
+                b
+            }
+            if (entryBytes != null) {
+                val entryText = entryBytes.toString(Charsets.UTF_8)
+                val chunkRegex = Regex("assets/[A-Za-z0-9._-]+\\.(?:js|css)")
+                chunkRegex.findAll(entryText).forEach { m ->
+                    val chunkPath = m.value
+                    discoveredLazyAssets.add("https://$CANONICAL_HOST/$chunkPath")
+                }
+            }
+        }
+        assetUrls.addAll(discoveredLazyAssets)
+
+        val missingOrForcedAssets = assetUrls.filter { url ->
+            url != entryJsUrl && !hasValidCachedFile(url)
+        }
+        for (idx in missingOrForcedAssets.indices) {
+            val assetUrl = missingOrForcedAssets[idx]
+            notifyProgress("Uygulama dosyaları indiriliyor (${idx + 1}/${missingOrForcedAssets.size})...")
+            val res = downloadAndCacheUrl(assetUrl, cacheBust = false)
+            if (res != null) {
+                anyChanged = true
+                updatedCount++
             }
         }
 
-        // 3B) Yedek senkronizasyon: tablet.html içindeki script/css adreslerini doğrudan çek
-        notifyProgress("Menü dosyaları doğrudan indiriliyor...")
-        lastWasSecurityChallenge = false
-        val htmlBytes = downloadAndCacheUrl("https://$CANONICAL_HOST/tablet.html", cacheBust = force)
-            ?: run {
-                if (lastWasSecurityChallenge) {
-                    lastSyncBlockedByChallenge = true
-                    lastSyncStatus = "Güvenlik doğrulaması gerekli (çerez yenilenecek)"
-                } else {
-                    lastSyncStatus = lastSubresourceError ?: lastConnErr ?: "Sunucuya erişilemedi"
-                }
-                return false
-            }
-        val html = htmlBytes.toString(Charsets.UTF_8)
-
-        val urlsToSync = linkedSetOf(
-            "https://$CANONICAL_HOST/tablet.css",
-            "https://$CANONICAL_HOST/menu-data.php?v=lang-1",
-            "https://$CANONICAL_HOST/menu-ui.js",
-            "https://$CANONICAL_HOST/tablet.js",
-            "https://$CANONICAL_HOST/logo-client.js",
-            "https://$CANONICAL_HOST/waiter-button.js",
-            "https://$CANONICAL_HOST/site-logo.php",
-            "https://$CANONICAL_HOST/api.php?action=menu"
+        // 3) /api/public/catalog menü + ürün görselleri senkronizasyonu (ETag / 304)
+        notifyProgress("Menü kataloğu kontrol ediliyor...")
+        val catalogValidOnDisk = hasValidCachedFile(CATALOG_API_URL)
+        val catalogIfNoneMatch = if (!force && catalogValidOnDisk) prevCatalogEtag else null
+        val catalogFetchUrl = if (force) appendCacheBuster(CATALOG_API_URL) else CATALOG_API_URL
+        val catalogOutcome = fetchValidatedFromNetwork(
+            fullUrl = catalogFetchUrl,
+            path = "/api/public/catalog",
+            maxAttempts = 2,
+            ifNoneMatch = catalogIfNoneMatch
         )
-        val assetRegex = Regex("(?:src|href)=\"([^\"]+\\.(?:js|css|php)(?:\\?[^\"]*)?)\"")
-        assetRegex.findAll(html).forEach { m ->
-            val raw = m.groupValues.getOrNull(1)?.trim() ?: ""
-            if (raw.isNotEmpty() && !raw.startsWith("http://") && !raw.startsWith("https://") && !raw.startsWith("//") && !raw.contains("analytics.js")) {
-                urlsToSync.add("https://$CANONICAL_HOST/${raw.removePrefix("/")}")
+
+        var catalogJsonText: String? = null
+        when {
+            catalogOutcome.bytes != null -> {
+                save(canonicalKeyForUrl(CATALOG_API_URL), catalogOutcome.bytes, catalogOutcome.mime)
+                val newEtag = catalogOutcome.etag
+                val etagChanged = newEtag.isNullOrBlank() || newEtag != prevCatalogEtag || !catalogValidOnDisk
+                if (!newEtag.isNullOrBlank()) {
+                    syncPrefs.edit().putString(KEY_CATALOG_ETAG, newEtag).apply()
+                }
+                if (etagChanged || force) {
+                    anyChanged = true
+                    updatedCount++
+                }
+                catalogJsonText = catalogOutcome.bytes.toString(Charsets.UTF_8)
+            }
+            catalogOutcome.notModified -> {
+                val f = File(cacheDir, canonicalKeyForUrl(CATALOG_API_URL) + ".bin")
+                if (f.exists()) catalogJsonText = try { f.readBytes().toString(Charsets.UTF_8) } catch (_: Exception) { null }
+            }
+            else -> {
+                lastSyncStatus = "Katalog alınamadı (${catalogOutcome.error ?: "hata"})"
+                return false
             }
         }
 
-        var allCoreOk = true
-        val urlList = urlsToSync.toList()
-        for (idx in urlList.indices) {
-            val assetUrl = urlList[idx]
-            notifyProgress("Dosyalar indiriliyor (${idx + 1}/${urlList.size})...")
-            val res = downloadAndCacheUrl(assetUrl, cacheBust = force)
-            val low = assetUrl.lowercase()
-            if (res == null && (low.contains("menu-data.php") || low.contains("menu-ui.js") || low.contains("tablet.js") || low.contains("tablet.css"))) {
-                allCoreOk = false
+        // Katalog içinde geçen yerel /assets/... görsellerini önbellekle
+        if (catalogJsonText != null) {
+            val imgUrls = linkedSetOf<String>()
+            val imgRegex = Regex("(/assets/[A-Za-z0-9._/-]+\\.(?:png|jpg|jpeg|webp|svg))")
+            imgRegex.findAll(catalogJsonText).forEach { m ->
+                val rel = m.groupValues.getOrNull(1)?.trim() ?: ""
+                if (rel.isNotEmpty()) {
+                    imgUrls.add("https://$CANONICAL_HOST$rel")
+                }
+            }
+            val missingImgs = imgUrls.filter { url -> force || !hasValidCachedFile(url) }
+            for (idx in missingImgs.indices) {
+                notifyProgress("Görseller indiriliyor (${idx + 1}/${missingImgs.size})...")
+                val res = downloadAndCacheUrl(missingImgs[idx], cacheBust = force)
+                if (res != null) {
+                    anyChanged = true
+                    updatedCount++
+                }
             }
         }
 
-        if (allCoreOk && hasCompleteOfflineBundle()) {
+        if (hasCompleteOfflineBundle()) {
             lastSubresourceError = null
             lastSyncBlockedByChallenge = false
-            if (remoteTag != null) {
-                syncPrefs.edit().putString(KEY_SYNC_TAG, remoteTag).apply()
+            if (anyChanged || currentVer == 0L) {
+                currentVer += 1L
+                syncPrefs.edit().putLong(KEY_SYNC_VERSION, currentVer).apply()
             }
-            lastSyncStatus = "Yedek senkron tamamlandı"
-            return true
+            lastSyncStatus = if (updatedCount > 0) {
+                "v$currentVer • $updatedCount dosya güncellendi"
+            } else {
+                "Güncel (v$currentVer)"
+            }
+            return anyChanged || force
         }
-        lastSyncStatus = "Yedek senkron başarısız (${lastSubresourceError ?: "dosya eksik"})"
+
+        lastSyncStatus = "Çekirdek dosya eksik (${lastSubresourceError ?: "tekrar denenecek"})"
         return false
     }
 
@@ -1347,19 +1272,18 @@ private class OfflineMenuCache(
         val path = uri.path?.lowercase() ?: ""
         val isFontHost = host == "fonts.googleapis.com" || host == "fonts.gstatic.com"
         val cacheKey = if (isFontHost) hashKey(fullUrl) else hashKey(canonicalFallbackUrl(uri))
-        val isLiveApi = path.contains("api.php")
+        val isCatalogApi = path.contains("/api/public/catalog")
         val isCoreAsset = !isFontHost && (
             request.isForMainFrame ||
-            path.endsWith("tablet.html") ||
-            path.contains("menu-data.php") ||
-            path.endsWith("menu-ui.js") ||
-            path.endsWith("tablet.js") ||
-            path.endsWith("tablet.css")
+            path == "/kiosk" ||
+            path.endsWith(".html") ||
+            path.endsWith(".js") ||
+            path.endsWith(".css") ||
+            isCatalogApi
         )
         val cachedBefore = load(cacheKey, path)
         val onlineNow = isNetworkAvailable(appContext)
 
-        // Google Fonts her zaman önbellek öncelikli; erişilemezse sayfa çizimini asla kilitlemez.
         if (isFontHost) {
             if (cachedBefore != null) return cachedBefore
             if (onlineNow) {
@@ -1383,9 +1307,8 @@ private class OfflineMenuCache(
             return WebResourceResponse(emptyMime, "UTF-8", 200, "OK", mapOf("Access-Control-Allow-Origin" to "*"), ByteArrayInputStream(ByteArray(0)))
         }
 
-        // CACHE-FIRST: Çekirdek paket tamsa ve bu canlı api.php isteği değilse önbellekten ANINDA (0 ms) sun.
-        // Güncellemeler arka plandaki senkronizasyon döngüsü veya yönetici güncelleme butonu ile kanonik anahtara yazılır.
-        if (!isLiveApi && cachedBefore != null && (!request.isForMainFrame || hasCompleteOfflineBundle())) {
+        // CACHE-FIRST: Çekirdek paket tamsa diskten 0 ms'de sun (güncellemeler ETag senkronu ve acil butonla yenilenir).
+        if (cachedBefore != null && (!request.isForMainFrame || hasCompleteOfflineBundle())) {
             if (request.isForMainFrame) {
                 lastMainFrameLoaded = true
                 lastSubresourceError = null
@@ -1399,29 +1322,33 @@ private class OfflineMenuCache(
         }
         if (onlineNow || cachedBefore == null) {
             val attempts = if (isCoreAsset) 2 else 1
-            val (result, err) = fetchValidatedFromNetwork(fullUrl, path, maxAttempts = attempts)
-            if (result != null) {
-                val (bytes, mime) = result
+            val outcome = fetchValidatedFromNetwork(fullUrl, path, maxAttempts = attempts)
+            if (outcome.bytes != null) {
                 if (request.isForMainFrame) {
                     lastMainFrameLoaded = true
                     lastSubresourceError = null
+                    if (!outcome.etag.isNullOrBlank()) {
+                        syncPrefs.edit().putString(KEY_HTML_ETAG, outcome.etag).apply()
+                    }
+                } else if (isCatalogApi && !outcome.etag.isNullOrBlank()) {
+                    syncPrefs.edit().putString(KEY_CATALOG_ETAG, outcome.etag).apply()
                 }
-                save(cacheKey, bytes, mime)
-                if (isCoreAsset || isLiveApi) {
+                save(cacheKey, outcome.bytes, outcome.mime)
+                if (isCoreAsset) {
                     mainHandler.post { onConnectionStatusChanged(true) }
                 }
-                return buildResponse(bytes, mime, path)
+                return buildResponse(outcome.bytes, outcome.mime, path)
             } else {
-                lastErrMsg = err
-                if (isCoreAsset && !request.isForMainFrame && err != null) {
-                    val shortName = path.substringAfterLast('/').ifBlank { "script" }
-                    lastSubresourceError = "$shortName: $err"
+                lastErrMsg = outcome.error
+                if (isCoreAsset && !request.isForMainFrame && outcome.error != null) {
+                    val shortName = path.substringAfterLast('/').ifBlank { "dosya" }
+                    lastSubresourceError = "$shortName: ${outcome.error}"
                 }
-                if (isCoreAsset || isLiveApi) {
+                if (isCoreAsset) {
                     mainHandler.post { onConnectionStatusChanged(false) }
                 }
             }
-        } else if (isCoreAsset || isLiveApi) {
+        } else if (isCoreAsset) {
             mainHandler.post { onConnectionStatusChanged(false) }
         }
 
@@ -1433,8 +1360,6 @@ private class OfflineMenuCache(
         }
 
         if (request.isForMainFrame) {
-            // Menü dışı HTML ara sayfası (Cloudflare / Imunify360 / LiteSpeed "Bir dakika bekleyin..." vb.)
-            // algılandıysa WebView'in kendi Chromium motoruyla doğrulamayı geçip çerez almasına izin ver.
             if (lastWasSecurityChallenge) {
                 lastMainFrameLoaded = false
                 activateChallengePassThrough(180_000L)
@@ -1443,7 +1368,7 @@ private class OfflineMenuCache(
             lastMainFrameLoaded = false
             val err = lastErrMsg ?: if (!onlineNow) "İnternet bağlantısı yok (Çevrimdışı önbellek henüz tam değil)" else "Sunucuya erişilemedi"
             mainHandler.post { onCoreError(err) }
-            val placeholder = "<!doctype html><html><body style='margin:0;background:#092746'></body></html>".toByteArray(Charsets.UTF_8)
+            val placeholder = "<!doctype html><html><body style='margin:0;background:#0A1F18'></body></html>".toByteArray(Charsets.UTF_8)
             return WebResourceResponse("text/html", "UTF-8", 200, "OK", emptyMap(), ByteArrayInputStream(placeholder))
         }
         return null
@@ -1485,7 +1410,7 @@ private class OfflineMenuCache(
     }
 
     private fun injectPolyfill(bytes: ByteArray): ByteArray {
-        val polyfill = "<script>var __oc,__nc;(function(){" +
+        val polyfill = "<script>(function(){" +
             "window.__kioskJsErr='';window.addEventListener('error',function(e){if(!window.__kioskJsErr)window.__kioskJsErr=(e.message||'JS Hatasi')+' ('+(e.filename||'').split('/').pop()+':'+(e.lineno||0)+')';});" +
             "if(!Object.hasOwn){Object.hasOwn=function(o,p){return o!=null&&Object.prototype.hasOwnProperty.call(o,p);};}" +
             "if(!Object.fromEntries){Object.fromEntries=function(it){var o={};for(var x of it){o[x[0]]=x[1];}return o;};}" +
@@ -1493,75 +1418,13 @@ private class OfflineMenuCache(
             "if(!Array.prototype.at){Array.prototype.at=function(n){n=Math.trunc(n)||0;if(n<0)n+=this.length;if(n<0||n>=this.length)return undefined;return this[n];};}" +
             "if(!Array.prototype.flat){Array.prototype.flat=function(d){var dp=d===undefined?1:Number(d);var fl=function(a,l){var r=[];for(var i=0;i<a.length;i++){if(Array.isArray(a[i])&&l>0){r=r.concat(fl(a[i],l-1));}else{r.push(a[i]);}}return r;};return fl(this,dp);};}" +
             "if(!Array.prototype.flatMap){Array.prototype.flatMap=function(fn,th){return this.map(fn,th).flat(1);};}" +
-            "var rc=function(){while(this.firstChild)this.removeChild(this.firstChild);for(var i=0;i<arguments.length;i++){var n=arguments[i];this.appendChild(typeof n==='string'?document.createTextNode(n):n);}};" +
-            "if(typeof Element!=='undefined'&&!Element.prototype.replaceChildren){Element.prototype.replaceChildren=rc;}" +
-            "if(typeof DocumentFragment!=='undefined'&&!DocumentFragment.prototype.replaceChildren){DocumentFragment.prototype.replaceChildren=rc;}" +
-            "if(typeof HTMLDialogElement!=='undefined'&&!HTMLDialogElement.prototype.showModal){HTMLDialogElement.prototype.showModal=function(){this.setAttribute('open','');};HTMLDialogElement.prototype.close=function(){this.removeAttribute('open');};}" +
-            "try{document.querySelectorAll(':has(*)');}catch(_e){" +
-            "var wrapQsa=function(orig){return function(sel){try{return orig.call(this,sel);}catch(err){if(typeof sel==='string'&&sel.indexOf(':has(')!==-1){var parts=sel.split(','),out=[],seen=[];for(var i=0;i<parts.length;i++){var p=parts[i].trim();if(p==='header>a:has(img[data-brand-logo])'){var imgs=this.querySelectorAll('header > a > img[data-brand-logo]');for(var k=0;k<imgs.length;k++){var pa=imgs[k].parentNode;if(pa&&seen.indexOf(pa)===-1){seen.push(pa);out.push(pa);}}}else if(p.indexOf(':has(')===-1){try{var list=orig.call(this,p);for(var j=0;j<list.length;j++){if(seen.indexOf(list[j])===-1){seen.push(list[j]);out.push(list[j]);}}}catch(_x){}}}return out;}return [];}};};" +
-            "if(typeof Document!=='undefined')Document.prototype.querySelectorAll=wrapQsa(Document.prototype.querySelectorAll);" +
-            "if(typeof Element!=='undefined')Element.prototype.querySelectorAll=wrapQsa(Element.prototype.querySelectorAll);" +
-            "}" +
             "})();</script>"
-        val legacyGridGap = if (chromeMajor in 1..65) "#chips.category-grid,#cards{grid-gap:18px}" else ""
-        val layoutFixStyle = "<style id=\"kiosk-tablet-layout-fix\">" +
-            legacyGridGap +
-            "@media(min-width:340px) and (max-width:560px){" +
-            ".menu-content{padding-left:14px !important;padding-right:14px !important}" +
-            "#chips.category-grid,#cards{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important;grid-gap:12px !important;gap:12px !important}" +
-            ".category-tile>.category-name{font-size:20px !important;padding:12px 12px 14px !important}" +
-            ".category-tile>.category-arrow{width:28px !important;height:28px !important;margin:10px 12px 12px 0 !important;font-size:18px !important}" +
-            ".card-body{padding:10px 12px !important}" +
-            ".card h2{font-size:17px !important}" +
-            ".card p.ingredients{font-size:13px !important}" +
-            ".card b{font-size:16px !important}" +
-            "}" +
-            "@supports not (display:grid){" +
-            "#chips.category-grid,#cards{display:-webkit-flex !important;display:flex !important;-webkit-flex-wrap:wrap !important;flex-wrap:wrap !important}" +
-            "#chips.category-grid>.category-tile,#cards>.card{width:48% !important;margin:1% !important;box-sizing:border-box !important}" +
-            "}" +
-            "@supports not (aspect-ratio:1/1){" +
-            ".category-illustrated>.category-art{height:185px !important}" +
-            ".tablet-card-photo>img{height:175px !important;object-fit:contain !important}" +
-            "}" +
-            "#chips[hidden],#cards[hidden]{display:none !important}" +
-            "</style>"
         var html = bytes.toString(Charsets.UTF_8)
         val headIdx = html.indexOf("<head>")
-        if (!html.contains("var __oc,__nc;") && headIdx >= 0) {
+        if (!html.contains("window.__kioskJsErr") && headIdx >= 0) {
             html = html.substring(0, headIdx + 6) + polyfill + html.substring(headIdx + 6)
         }
-        val headCloseIdx = html.indexOf("</head>")
-        if (!html.contains("kiosk-tablet-layout-fix") && headCloseIdx >= 0) {
-            html = html.substring(0, headCloseIdx) + layoutFixStyle + html.substring(headCloseIdx)
-        }
         return html.toByteArray(Charsets.UTF_8)
-    }
-
-    private fun downlevelLegacyJs(bytes: ByteArray): ByteArray {
-        return try {
-            var out = bytes.toString(Charsets.UTF_8)
-            out = out.replace(Regex("\\bcatch\\s*\\{"), "catch(__kioskErr){")
-            out = out.replace(
-                Regex("([A-Za-z_\\$][\\w\\$.]*)\\s*\\?\\?\\s*('[^']*'|\"[^\"]*\"|[A-Za-z0-9_\\$.]+)"),
-                "((__nc=\$1)!=null?__nc:\$2)"
-            )
-            out = out.replace(
-                Regex("([A-Za-z_\\$][\\w\\$.]*(?:\\([^()]*\\)|\\[[^\\]]+\\])*)\\?\\.\\[([^\\]]+)\\]"),
-                "((__oc=\$1)!=null?__oc[\$2]:undefined)"
-            )
-            out = out.replace(
-                Regex("([A-Za-z_\\$][\\w\\$.]*(?:\\([^()]*\\)|\\[[^\\]]+\\])*)\\?\\.([A-Za-z_\\$][\\w\\$]*)\\(([^()]*)\\)"),
-                "((__oc=\$1)!=null?__oc.\$2(\$3):undefined)"
-            )
-            out = out.replace(
-                Regex("([A-Za-z_\\$][\\w\\$.]*(?:\\([^()]*\\)|\\[[^\\]]+\\])*)\\?\\.([A-Za-z_\\$][\\w\\$]*)"),
-                "((__oc=\$1)!=null?__oc.\$2:undefined)"
-            )
-            ("var __oc,__nc;\n" + out).toByteArray(Charsets.UTF_8)
-        } catch (_: Exception) {
-            bytes
-        }
     }
 
     private fun downlevelLegacyCss(bytes: ByteArray): ByteArray {
@@ -1575,12 +1438,9 @@ private class OfflineMenuCache(
 
     private fun buildResponse(bytes: ByteArray, mime: String, path: String): WebResourceResponse {
         val lowPath = path.lowercase()
-        val isDataOnlyJs = lowPath.contains("menu-data.php") || lowPath.contains("tablet-category-art.js") || bytes.size > 200_000
-        val isJs = (mime.contains("javascript") || lowPath.endsWith(".js")) && !isDataOnlyJs
         val isCss = mime.startsWith("text/css") || lowPath.endsWith(".css")
         val finalBytes = when {
             mime.startsWith("text/html") -> injectPolyfill(bytes)
-            isJs && (chromeMajor == 0 || chromeMajor < 90) -> downlevelLegacyJs(bytes)
             isCss && (chromeMajor == 0 || chromeMajor < 109) -> downlevelLegacyCss(bytes)
             else -> bytes
         }
@@ -1596,12 +1456,12 @@ private class OfflineMenuCache(
     private fun guessMimeType(uri: Uri): String {
         val path = uri.path?.lowercase() ?: ""
         return when {
-            path.endsWith(".html") -> "text/html"
+            path == "/kiosk" || path.endsWith(".html") -> "text/html"
             path.endsWith(".css") -> "text/css"
-            path.endsWith(".js") || path.contains("menu-data.php") -> "application/javascript"
-            path.contains("api.php") -> "application/json"
+            path.endsWith(".js") || path.endsWith(".mjs") -> "application/javascript"
+            path.startsWith("/api/") -> "application/json"
             path.endsWith(".png") -> "image/png"
-            path.endsWith(".webp") || path.contains("site-logo.php") -> "image/webp"
+            path.endsWith(".webp") -> "image/webp"
             path.endsWith(".jpg") || path.endsWith(".jpeg") -> "image/jpeg"
             path.endsWith(".svg") -> "image/svg+xml"
             path.endsWith(".ico") -> "image/x-icon"
@@ -1922,7 +1782,7 @@ fun KioskScreen(
                             val host = uri.host?.lowercase() ?: return true
                             val path = uri.path?.lowercase() ?: ""
                             if (offlineCache.isChallengePassThroughActive()) {
-                                val allowedChallengeHost = host.endsWith("simitcay.online") ||
+                                val allowedChallengeHost = host.endsWith("caddesimit.com") ||
                                     host.endsWith("cloudflare.com") ||
                                     host.endsWith("hcaptcha.com") ||
                                     host.endsWith("recaptcha.net") ||
@@ -1930,10 +1790,10 @@ fun KioskScreen(
                                     host.endsWith("google.com")
                                 return !allowedChallengeHost
                             }
-                            if (host.endsWith("simitcay.online") && path.contains("tablet.html")) {
+                            if (host.endsWith("caddesimit.com") && path.startsWith("/kiosk")) {
                                 return false
                             }
-                            if (host.endsWith("simitcay.online")) {
+                            if (host.endsWith("caddesimit.com")) {
                                 view?.loadUrl(targetUrl)
                             }
                             return true
@@ -1957,8 +1817,8 @@ fun KioskScreen(
                             error: SslError?
                         ) {
                             val errHost = try { Uri.parse(error?.url ?: "").host?.lowercase() ?: "" } catch (_: Exception) { "" }
-                            if (errHost.endsWith("simitcay.online") &&
-                                KioskTlsHelper.simitcayVerifiedByOkHttp
+                            if (errHost.endsWith("caddesimit.com") &&
+                                KioskTlsHelper.kioskHostVerifiedByOkHttp
                             ) {
                                 handler?.proceed()
                             } else {
@@ -2000,14 +1860,13 @@ fun KioskScreen(
                                 !url.startsWith("chrome-error://") &&
                                 !url.startsWith("data:")
                             ) {
-                                // Güvenlik doğrulaması ("Bir dakika bekleyin...") geçildiyse çerezi kaydet ve önbelleği doldur
                                 if (offlineCache.isChallengePassThroughActive()) {
                                     val checkMenuAfterChallenge = {
                                         view?.evaluateJavascript(
-                                            "(function(){var g=document.getElementById('gate'),b=document.getElementById('board'),i=document.getElementById('intro');if(!g)return 'CHALLENGE';var ok=(g.children.length>0)||(b&&!b.hidden)||(i&&!i.hidden);return ok?'MENU_OK':'MENU_NEED_POLYFILL';})()"
+                                            "(function(){var r=document.getElementById('root');if(!r)return 'CHALLENGE';return r.children.length>0?'MENU_OK':'MENU_LOADING';})()"
                                         ) { raw ->
                                             val clean = raw?.trim('"') ?: ""
-                                            if (clean == "MENU_OK" || clean == "MENU_NEED_POLYFILL") {
+                                            if (clean == "MENU_OK") {
                                                 try {
                                                     CookieManager.getInstance().flush()
                                                 } catch (_: Exception) {
@@ -2017,39 +1876,34 @@ fun KioskScreen(
                                                 showInitialError = false
                                                 lastErrorReason = null
                                                 kioskScope.launch {
-                                                    val synced = withContext(Dispatchers.IO) {
+                                                    withContext(Dispatchers.IO) {
                                                         offlineCache.syncInBackgroundIfNeeded(force = true)
                                                     }
                                                     cachedCount = offlineCache.cachedFileCount()
                                                     syncVersionNum = offlineCache.currentSyncVersion()
                                                     syncStatusText = offlineCache.lastSyncStatus
-                                                    if (clean == "MENU_NEED_POLYFILL" && (synced || offlineCache.hasCompleteOfflineBundle())) {
-                                                        view.clearCache(true)
-                                                        view.loadUrl(targetUrl)
-                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    view?.postDelayed({ checkMenuAfterChallenge() }, 2000)
+                                    view?.postDelayed({ checkMenuAfterChallenge() }, 2500)
                                     view?.postDelayed({
                                         if (offlineCache.isChallengePassThroughActive()) {
                                             checkMenuAfterChallenge()
                                         }
-                                    }, 6000)
+                                    }, 6500)
                                 } else if (offlineCache.lastMainFrameLoaded) {
                                     hasLoadedOnce = true
                                     showInitialError = false
                                     lastErrorReason = null
                                     view?.postDelayed({
                                         view.evaluateJavascript(
-                                            "(function(){var g=document.getElementById('gate'),b=document.getElementById('board'),i=document.getElementById('intro');var ok=(g&&g.children.length>0)||(b&&!b.hidden)||(i&&!i.hidden);var st='M:'+(typeof MENU_DATA!=='undefined'?1:0)+' U:'+(typeof menuUnitLabel==='function'?1:0)+' G:'+(typeof renderGate==='function'?1:0);return (ok?'OK':'EMPTY')+'|'+st+'|'+(window.__kioskJsErr||'');})()"
+                                            "(function(){var r=document.getElementById('root');var ok=!!(r&&r.children.length>0);return (ok?'OK':'EMPTY')+'|'+(window.__kioskJsErr||'');})()"
                                         ) { raw ->
                                             val clean = raw?.trim('"') ?: ""
                                             if (clean.startsWith("EMPTY")) {
                                                 val parts = clean.split('|')
-                                                val flags = parts.getOrNull(1) ?: ""
-                                                val jsErr = parts.getOrNull(2).orEmpty().ifBlank { lastJsError ?: "" }
+                                                val jsErr = parts.getOrNull(1).orEmpty().ifBlank { lastJsError ?: "" }
                                                 val subErr = offlineCache.lastSubresourceError ?: ""
                                                 if (!emptyAutoRepairTried && isNetworkAvailable(context)) {
                                                     emptyAutoRepairTried = true
@@ -2065,13 +1919,13 @@ fun KioskScreen(
                                                             view.clearCache(true)
                                                             view.loadUrl(targetUrl)
                                                         } else {
-                                                            val detail = listOf(flags, jsErr, subErr).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Menü scripti yüklenemedi" }
+                                                            val detail = listOf(jsErr, subErr).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Menü arayüzü yüklenemedi" }
                                                             lastErrorReason = "Sayfa boş kaldı ($detail)"
                                                             showInitialError = true
                                                         }
                                                     }
                                                 } else {
-                                                    val detail = listOf(flags, jsErr, subErr).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Menü scripti yüklenemedi" }
+                                                    val detail = listOf(jsErr, subErr).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Menü arayüzü yüklenemedi" }
                                                     lastErrorReason = "Sayfa boş kaldı ($detail)"
                                                     showInitialError = true
                                                 }
@@ -2079,7 +1933,7 @@ fun KioskScreen(
                                                 emptyAutoRepairTried = false
                                             }
                                         }
-                                    }, 5000)
+                                    }, 6000)
                                 }
                                 cachedCount = offlineCache.cachedFileCount()
                             }
@@ -2104,7 +1958,7 @@ fun KioskScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFF092746)),
+                    .background(Color(0xFF0A1F18)),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -2114,16 +1968,17 @@ fun KioskScreen(
                     Text(text = "📶", fontSize = 64.sp)
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "Sunucuya Bağlanılamadı",
-                        fontSize = 22.sp,
+                        text = "Cadde Simit Kiosk — Sunucuya Bağlanılamadı",
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = Color(0xFFF2C96B),
+                        textAlign = TextAlign.Center
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "simitcay.online sunucusuna şu an ulaşılamıyor (60 saniyede bir otomatik tekrar denenir).",
+                        text = "www.caddesimit.com/kiosk sunucusuna şu an ulaşılamıyor (60 saniyede bir otomatik tekrar denenir).",
                         fontSize = 14.sp,
-                        color = Color(0xFFCBD5E1),
+                        color = Color(0xFFE2E8F0),
                         textAlign = TextAlign.Center
                     )
                     if (!lastErrorReason.isNullOrBlank()) {
@@ -2150,7 +2005,7 @@ fun KioskScreen(
                                 showInitialError = false
                                 webViewRef?.loadUrl(targetUrl)
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF59E0B))
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706))
                         ) {
                             Text("Yeniden Dene")
                         }
@@ -2170,7 +2025,7 @@ fun KioskScreen(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-                    .background(Color(0xDD0F172A), RoundedCornerShape(12.dp))
+                    .background(Color(0xDD0A1F18), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 5.dp)
             ) {
                 Text(
@@ -2185,44 +2040,43 @@ fun KioskScreen(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(12.dp)
-                    .background(Color(0xCC0F172A), RoundedCornerShape(12.dp))
+                    .background(Color(0xCC0A1F18), RoundedCornerShape(12.dp))
                     .padding(horizontal = 10.dp, vertical = 5.dp)
             ) {
                 Text(
                     text = "Çevrimdışı Mod • Önbellekten Gösteriliyor",
-                    color = Color(0xFFFBBF24),
+                    color = Color(0xFFF2C96B),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
         }
 
-        if (!isScreenSleeping && batteryPercent >= 0) {
-            KioskBatteryIndicator(
-                batteryPercent = batteryPercent,
-                isCharging = isCharging,
+        // ÜST ORTA: Yönetici Kilit İkonu (pilin solunda, eşit yükseklikte) + Pil Göstergesi
+        if (!isScreenSleeping) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 8.dp)
-            )
-        }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .size(100.dp)
-                .background(Color.Transparent)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onLongPress = {
-                            cachedCount = offlineCache.cachedFileCount()
-                            syncVersionNum = offlineCache.currentSyncVersion()
-                            syncStatusText = offlineCache.lastSyncStatus
-                            showAdminDialog = true
-                        }
+            ) {
+                KioskAdminLockButton(
+                    onClick = {
+                        cachedCount = offlineCache.cachedFileCount()
+                        syncVersionNum = offlineCache.currentSyncVersion()
+                        syncStatusText = offlineCache.lastSyncStatus
+                        showAdminDialog = true
+                    }
+                )
+                if (batteryPercent >= 0) {
+                    KioskBatteryIndicator(
+                        batteryPercent = batteryPercent,
+                        isCharging = isCharging
                     )
                 }
-        )
+            }
+        }
 
         if (isScreenSleeping) {
             Box(
@@ -2351,6 +2205,70 @@ fun KioskScreen(
 }
 
 @Composable
+private fun KioskAdminLockButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .height(26.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xCC0A1F18), RoundedCornerShape(999.dp))
+            .border(1.dp, Color(0x66F2C96B), RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp)
+    ) {
+        Canvas(modifier = Modifier.size(width = 12.dp, height = 13.dp)) {
+            val strokePx = 1.6.dp.toPx()
+            val shackleW = size.width * 0.56f
+            val shackleLeft = (size.width - shackleW) / 2f
+            val shackleTop = strokePx * 0.5f
+            val shackleH = size.height * 0.48f
+
+            drawArc(
+                color = Color(0xFFF2C96B),
+                startAngle = 180f,
+                sweepAngle = 180f,
+                useCenter = false,
+                topLeft = Offset(shackleLeft, shackleTop),
+                size = Size(shackleW, shackleH),
+                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+            )
+            val legTop = shackleTop + shackleH / 2f
+            val bodyTop = size.height * 0.44f
+            drawLine(
+                color = Color(0xFFF2C96B),
+                start = Offset(shackleLeft, legTop),
+                end = Offset(shackleLeft, bodyTop),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = Color(0xFFF2C96B),
+                start = Offset(shackleLeft + shackleW, legTop),
+                end = Offset(shackleLeft + shackleW, bodyTop),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
+
+            val bodyHeight = size.height - bodyTop
+            drawRoundRect(
+                color = Color(0xFFF2C96B),
+                topLeft = Offset(0.5.dp.toPx(), bodyTop),
+                size = Size(size.width - 1.dp.toPx(), bodyHeight),
+                cornerRadius = CornerRadius(2.2.dp.toPx(), 2.2.dp.toPx())
+            )
+            drawCircle(
+                color = Color(0xFF0A1F18),
+                radius = 1.2.dp.toPx(),
+                center = Offset(size.width * 0.5f, bodyTop + bodyHeight * 0.5f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun KioskBatteryIndicator(
     batteryPercent: Int,
     isCharging: Boolean,
@@ -2372,9 +2290,10 @@ private fun KioskBatteryIndicator(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
-            .background(Color(0xCC091B30), RoundedCornerShape(999.dp))
+            .height(26.dp)
+            .background(Color(0xCC0A1F18), RoundedCornerShape(999.dp))
             .border(1.dp, borderColor, RoundedCornerShape(999.dp))
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .padding(horizontal = 10.dp)
     ) {
         Canvas(modifier = Modifier.size(width = 24.dp, height = 12.dp)) {
             val strokePx = 1.4.dp.toPx()
@@ -2443,7 +2362,7 @@ private suspend fun downloadApkFile(
         val client = createResilientOkHttpClient(connectSec = 15, readSec = 60)
         val req = Request.Builder()
             .url(apkUrl.trim())
-            .header("User-Agent", "SimitCayKioskUpdater/2.0")
+            .header("User-Agent", "CaddeSimitKioskUpdater/2.0")
             .build()
 
         client.newCall(req).execute().use { resp ->
@@ -2459,7 +2378,7 @@ private suspend fun downloadApkFile(
             val body = resp.body ?: return@withContext Result.failure(Exception("APK verisi boş"))
             val totalBytes = body.contentLength()
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val outFile = File(updatesDir, "SimitCay-Menu-update.apk")
+            val outFile = File(updatesDir, "CaddeSimit-Kiosk-update.apk")
 
             body.byteStream().use { input ->
                 outFile.outputStream().use { output ->
@@ -2502,7 +2421,7 @@ private fun installApkFile(
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
             val sessionId = packageInstaller.createSession(params)
             val session = packageInstaller.openSession(sessionId)
-            session.openWrite("SimitCayUpdate", 0, apkFile.length()).use { out ->
+            session.openWrite("CaddeSimitUpdate", 0, apkFile.length()).use { out ->
                 apkFile.inputStream().use { input -> input.copyTo(out) }
                 session.fsync(out)
             }
@@ -2587,7 +2506,7 @@ fun HardenedAdminDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (!isAuthenticated) "Yönetici Girişi" else "Kiosk Yapılandırması") },
+        title = { Text(if (!isAuthenticated) "Cadde Simit Kiosk — Yönetici" else "Cadde Simit Kiosk Ayarları") },
         text = {
             if (!isAuthenticated) {
                 Column {
